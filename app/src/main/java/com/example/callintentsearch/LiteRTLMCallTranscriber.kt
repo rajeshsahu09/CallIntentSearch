@@ -60,7 +60,8 @@ class LiteRTLMCallTranscriber(private val context: Context) {
     }
 
     private var engine: Engine? = null
-    private var conversation: Conversation? = null
+    // Removed persistent conversation to avoid "A session already exists" error.
+    // We create one-shot sessions for each extraction to satisfy role alternation requirements.
     private val conversationHistory = ConcurrentLinkedQueue<ConversationTurn>()
     private var isInitialized = false
     private var currentConversationId: String? = null
@@ -95,7 +96,7 @@ class LiteRTLMCallTranscriber(private val context: Context) {
     )
 
     /**
-     * Initialize the LiteRT-LM engine and conversation.
+     * Initialize the LiteRT-LM engine.
      * Should be called on a background coroutine.
      */
     suspend fun initialize(onComplete: () -> Unit = {}) = withContext(Dispatchers.IO) {
@@ -107,23 +108,13 @@ class LiteRTLMCallTranscriber(private val context: Context) {
 
             val engineConfig = EngineConfig(
                 modelPath = modelPath,
-                backend = Backend.CPU(),
+                backend = Backend.GPU(),
                 cacheDir = context.cacheDir.absolutePath
             )
 
             engine = Engine(engineConfig).apply { initialize() }
             Log.d(TAG, "Engine initialized")
 
-            val conversationConfig = ConversationConfig(
-                systemInstruction = Contents.of(SYSTEM_INSTRUCTION),
-                samplerConfig = SamplerConfig(
-                    topK = 40,
-                    topP = 0.95,
-                    temperature = 0.3
-                )
-            )
-
-            conversation = engine!!.createConversation(conversationConfig)
             currentConversationId = UUID.randomUUID().toString()
             isInitialized = true
 
@@ -153,14 +144,12 @@ class LiteRTLMCallTranscriber(private val context: Context) {
 
         activeInferenceJob = CoroutineScope(Dispatchers.IO).launch {
             try {
-                // Ensure only one inference runs at a time to satisfy role alternation 
-                // and hardware constraints.
+                // Ensure only one inference runs at a time (hardware/session limitation).
                 inferenceMutex.withLock {
                     val contextualizedPrompt = buildContextualizedPromptWithMemory(transcriptText, isFinal)
 
                     // Create a fresh conversation for EACH extraction request.
-                    // This avoids the "roles must alternate" error by ensuring a clean System -> User turn,
-                    // and prevents history bloat since we manage context manually in buildContextualizedPromptWithMemory.
+                    // This avoids the "roles must alternate" error by ensuring a clean System -> User turn.
                     val conversationConfig = ConversationConfig(
                         systemInstruction = Contents.of(SYSTEM_INSTRUCTION),
                         samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.3)
@@ -177,21 +166,17 @@ class LiteRTLMCallTranscriber(private val context: Context) {
                                 }
                             }
                             .collect { response ->
-                                // Safely extract text from response
                                 val responseText = try {
-                                    // toString() often provides a safe representation in LiteRT-LM if text is packed
                                     response.toString() 
                                 } catch (e: Exception) { "" }
                                 
                                 val result = parseModelResponse(responseText)
 
                                 if (result.hasContactIntent && result.personName != null) {
-                                    // Store the intent persistently
                                     pendingIntents.add(result)
                                     while (pendingIntents.size > MAX_PENDING_INTENTS) {
                                         pendingIntents.removeAt(0)
                                     }
-                                    Log.d(TAG, "Intent stored. Pending: ${pendingIntents.size}")
 
                                     withContext(Dispatchers.Main) {
                                         callback.onContactRequestDetected(
@@ -207,6 +192,7 @@ class LiteRTLMCallTranscriber(private val context: Context) {
                                 }
                             }
                     } finally {
+                        // Crucial: close the session so the next request can create one.
                         session.close()
                     }
                 }
@@ -232,9 +218,6 @@ class LiteRTLMCallTranscriber(private val context: Context) {
         }
     }
 
-    /**
-     * Builds a prompt that includes recent conversation and persistent memory.
-     */
     private fun buildContextualizedPromptWithMemory(currentText: String, isFinal: Boolean): String {
         val recentContext = if (conversationHistory.isNotEmpty()) {
             val historyList = conversationHistory.toList()
@@ -247,7 +230,7 @@ class LiteRTLMCallTranscriber(private val context: Context) {
         }
 
         val intentMemory = if (pendingIntents.isNotEmpty()) {
-            "\n\n⚠️ IMPORTANT: The following contact requests were detected earlier:\n" +
+            "\n\n⚠️ IMPORTANT: Previously detected contact requests:\n" +
                     pendingIntents.mapIndexed { i, intent ->
                         "${i+1}. Person: ${intent.personName}, Contact type: ${intent.contactType}"
                     }.joinToString("\n")
@@ -301,14 +284,7 @@ class LiteRTLMCallTranscriber(private val context: Context) {
     suspend fun resetConversation() {
         withContext(Dispatchers.IO) {
             activeInferenceJob?.cancel()
-            conversation?.close()
             conversationHistory.clear()
-
-            val conversationConfig = ConversationConfig(
-                systemInstruction = Contents.of(SYSTEM_INSTRUCTION),
-                samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.3)
-            )
-            conversation = engine?.createConversation(conversationConfig)
             currentConversationId = UUID.randomUUID().toString()
             clearAllPendingIntents()
         }
@@ -316,7 +292,6 @@ class LiteRTLMCallTranscriber(private val context: Context) {
 
     fun shutdown() {
         activeInferenceJob?.cancel()
-        conversation?.close()
         engine?.close()
         conversationHistory.clear()
         pendingIntents.clear()
